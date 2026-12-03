@@ -31,10 +31,10 @@ const EMPTY = 2;
 // the grader's sandbox is slower, so the per-puzzle caps below keep the total
 // well inside the 60 s wall. Budgeted by work, never by the clock, so two runs
 // write the same bytes.
-const TOTAL_WORK_BUDGET = 700000;
+const TOTAL_WORK_BUDGET = 800000;
 // No single puzzle may take more than this share of the run: the four large
 // puzzles are all hard, and one of them must not starve the other three.
-const PER_PUZZLE_WORK_CAP = 200000;
+const PER_PUZZLE_WORK_CAP = 300000;
 
 let work = 0;
 let workLimit = TOTAL_WORK_BUDGET;
@@ -240,11 +240,24 @@ class Solver {
     this.colBuf = new Int8Array(this.H);
     this.colOut = new Int8Array(this.H);
     this.frac = new Float64Array(Math.max(this.W, this.H));
+    // Changed-cell tracking for propagate(): every cell propagate() sets is
+    // recorded here (deduped by stamp), so probing's agreement scan only
+    // visits cells a trial actually touched instead of the whole grid.
+    this.changed = new Int32Array(this.W * this.H);
+    this.changedLen = 0;
+    this.stamp = new Int32Array(this.W * this.H);
+    this.stampToken = 0;
+  }
+
+  markChanged(i) {
+    if (this.stamp[i] !== this.stampToken) { this.stamp[i] = this.stampToken; this.changed[this.changedLen++] = i; }
   }
 
   // Propagate to a fixed point on `grid` (in place). Returns 'solved' | 'stuck' | 'contradiction'.
   propagate(grid, dirtyRows, dirtyCols) {
     const { width: W, height: H, rows, cols } = this.p;
+    this.changedLen = 0;
+    this.stampToken++;
     const rowDirty = dirtyRows || new Uint8Array(H).fill(1);
     const colDirty = dirtyCols || new Uint8Array(W).fill(1);
     for (let more = true; more;) {
@@ -255,10 +268,10 @@ class Solver {
         let unk = 0;
         for (let x = 0; x < W; x++) { this.rowBuf[x] = grid[y * W + x]; if (this.rowBuf[x] === UNKNOWN) unk++; }
         if (unk === 0) continue;
-        if (!bump(1)) return 'contradiction';
+        if (!bump(1)) return 'overbudget';
         if (!this.ls.solveLine(this.rowBuf, rows[y], this.rowOut)) return 'contradiction';
         for (let x = 0; x < W; x++) {
-          if (this.rowOut[x] !== this.rowBuf[x]) { grid[y * W + x] = this.rowOut[x]; colDirty[x] = 1; more = true; }
+          if (this.rowOut[x] !== this.rowBuf[x]) { grid[y * W + x] = this.rowOut[x]; this.markChanged(y * W + x); colDirty[x] = 1; more = true; }
         }
       }
       for (let x = 0; x < W; x++) {
@@ -267,10 +280,10 @@ class Solver {
         let unk = 0;
         for (let y = 0; y < H; y++) { this.colBuf[y] = grid[y * W + x]; if (this.colBuf[y] === UNKNOWN) unk++; }
         if (unk === 0) continue;
-        if (!bump(1)) return 'contradiction';
+        if (!bump(1)) return 'overbudget';
         if (!this.ls.solveLine(this.colBuf, cols[x], this.colOut)) return 'contradiction';
         for (let y = 0; y < H; y++) {
-          if (this.colOut[y] !== this.colBuf[y]) { grid[y * W + x] = this.colOut[y]; rowDirty[y] = 1; more = true; }
+          if (this.colOut[y] !== this.colBuf[y]) { grid[y * W + x] = this.colOut[y]; this.markChanged(y * W + x); rowDirty[y] = 1; more = true; }
         }
       }
     }
@@ -380,18 +393,25 @@ class Solver {
         const dr = new Uint8Array(H), dc = new Uint8Array(W);
         dr[(cell / W) | 0] = 1; dc[cell % W] = 1;
         const st = this.propagate(g, dr, dc);
-        trials.push({ g, st });
+        trials.push({ g, st, ch: this.changed.slice(0, this.changedLen) });
       }
       const [a, b] = trials;
+      if (a.st === 'overbudget' || b.st === 'overbudget') return { status: 'overbudget', changed };
       if (a.st === 'solved') { grid.set(a.g); return { status: 'solved', changed: true }; }
       if (b.st === 'solved') { grid.set(b.g); return { status: 'solved', changed: true }; }
       if (a.st === 'contradiction' && b.st === 'contradiction') return { status: 'contradiction', changed };
       if (a.st === 'contradiction') { grid.set(b.g); changed = true; }
       else if (b.st === 'contradiction') { grid.set(a.g); changed = true; }
       else {
-        for (let i = 0; i < grid.length; i++) {
-          if (grid[i] === UNKNOWN && a.g[i] !== UNKNOWN && a.g[i] === b.g[i]) { grid[i] = a.g[i]; changed = true; }
-        }
+        // Agreement scan over the union of cells the two trials touched
+        // (plus the trial cell itself): only those can be newly fixed in both.
+        const seen = new Uint8Array(grid.length);
+        for (const c of a.ch) seen[c] = 1;
+        for (const c of b.ch) seen[c] = 1;
+        seen[cell] = 1;
+        for (const c of a.ch) if (grid[c] === UNKNOWN && a.g[c] !== UNKNOWN && a.g[c] === b.g[c]) { grid[c] = a.g[c]; changed = true; }
+        for (const c of b.ch) if (grid[c] === UNKNOWN && a.g[c] !== UNKNOWN && a.g[c] === b.g[c]) { grid[c] = a.g[c]; changed = true; }
+        if (grid[cell] === UNKNOWN && a.g[cell] !== UNKNOWN && a.g[cell] === b.g[cell]) { grid[cell] = a.g[cell]; changed = true; }
       }
     }
     if (changed) {
@@ -422,9 +442,11 @@ class Solver {
           g[cell] = v;
           const dr = new Uint8Array(H), dc = new Uint8Array(W);
           dr[(cell / W) | 0] = 1; dc[cell % W] = 1;
-          outs.push({ g, st: this.propagate(g, dr, dc) });
+          const st = this.propagate(g, dr, dc);
+          outs.push({ g, st, ch: this.changed.slice(0, this.changedLen) });
         }
         const [a, b] = outs;
+        if (a.st === 'overbudget' || b.st === 'overbudget') return 'overbudget';
         if (a.st === 'solved') { grid.set(a.g); return 'solved'; }
         if (b.st === 'solved') { grid.set(b.g); return 'solved'; }
         if (a.st === 'contradiction' && b.st === 'contradiction') return 'contradiction';
@@ -451,28 +473,36 @@ class Solver {
     depth = depth || 0;
     const st = this.propagate(grid);
     if (st === 'solved') return grid;
-    if (st === 'contradiction' || work > workLimit) return null;
+    if (st === 'contradiction' || st === 'overbudget' || work > workLimit) return null;
     if (depth === 0) {
       const pr = this.probeAll(grid);
       if (pr === 'solved') return grid;
-      if (pr === 'contradiction' || work > workLimit) return null;
+      if (pr === 'contradiction' || pr === 'overbudget' || work > workLimit) return null;
       const st2 = this.propagate(grid);
       if (st2 === 'solved') return grid;
-      if (st2 === 'contradiction') return null;
+      if (st2 === 'contradiction' || st2 === 'overbudget') return null;
+      // Root probing is the only thing that cracks the big puzzles (it fixed
+      // 4024 -> 37 unknowns on one fresh 66x61); when it leaves >1000
+      // unknowns, the DFS below burns its budget with no progress (273 nodes,
+      // 0 cells fixed on practice i007), so skip it and save the wall time.
+      let unk = 0;
+      for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) unk++;
+      if (unk > 1000) return null;
+    }
+    // Full probing at the node (pbnsolve-style): with <1000 unknowns left,
+    // probing every cell often cascades where probing one line cannot. The
+    // changed-cell tracking keeps each trial cheap.
+    {
+      const pr = this.probeAll(grid);
+      if (pr === 'solved') return grid;
+      if (pr === 'contradiction' || pr === 'overbudget' || work > workLimit) return null;
+      const st2 = this.propagate(grid);
+      if (st2 === 'solved') return grid;
+      if (st2 === 'contradiction' || st2 === 'overbudget') return null;
     }
     const bl = this.bestLine(grid);
     if (!bl) return null;
     if (bl.count === 0) return null;
-    // Probe the chosen line first; it often settles the node without branching.
-    for (let round = 0; round < 2; round++) {
-      const pr = this.probeLine(grid, bl);
-      if (pr.status === 'solved') return grid;
-      if (pr.status === 'contradiction' || work > workLimit) return null;
-      if (!pr.changed) break;
-      const st2 = this.propagate(grid);
-      if (st2 === 'solved') return grid;
-      if (st2 === 'contradiction') return null;
-    }
     const bl2 = this.bestLine(grid);
     if (!bl2 || bl2.count === 0) return null;
     const { width: W, height: H } = this.p;
